@@ -11,10 +11,10 @@ export interface StorageOverviewCardProps {
 export const StorageOverviewCard: React.FC<StorageOverviewCardProps> = ({ overview }) => {
   const { colors, spacing, borderRadius } = useTheme();
 
-  const progressPercent = Math.min(
-    100,
-    Math.round((overview.storageUsedMB / overview.storageQuotaMB) * 100)
-  );
+  const progressPercent = overview.storageQuotaMB > 0
+    ? Math.min(100, Math.round((overview.storageUsedMB / overview.storageQuotaMB) * 100))
+    : 0;
+  const fillWidthPercent = overview.storageUsedMB > 0 ? Math.max(2, progressPercent) : 0;
 
   return (
     <View style={[styles.wrapper, { paddingHorizontal: spacing.lg, marginVertical: spacing.sm }]}>
@@ -69,7 +69,7 @@ export const StorageOverviewCard: React.FC<StorageOverviewCardProps> = ({ overvi
         {/* Clean Progress Bar */}
         <View style={styles.progressSection}>
           <View style={styles.progressBackground}>
-            <View style={[styles.progressFill, { width: `${Math.max(8, progressPercent)}%` }]} />
+            <View style={[styles.progressFill, { width: `${fillWidthPercent}%` }]} />
           </View>
           <View style={styles.progressLabels}>
             <Text style={styles.progressPercentText}>{progressPercent}% utilized</Text>

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Image, Pressable, Text, TextInput, View } from 'react-native';
+import { Alert, Image, Modal, Pressable, Text, TextInput, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Fingerprint, Lock } from 'lucide-react-native';
 import { ScreenContainer, Button } from '../../src/components/common';
@@ -15,6 +15,12 @@ export default function UnlockScreen() {
   const [pin, setPin] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState(auth.error);
+  const [forgotMode, setForgotMode] = useState<'closed' | 'menu' | 'biometric-reset' | 'erase'>('closed');
+  const [newPin, setNewPin] = useState('');
+  const [confirmNewPin, setConfirmNewPin] = useState('');
+  const [eraseConfirmText, setEraseConfirmText] = useState('');
+  const [forgotError, setForgotError] = useState('');
+  const [forgotBusy, setForgotBusy] = useState(false);
   const inputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
 
   useEffect(() => {
@@ -47,6 +53,57 @@ export default function UnlockScreen() {
       }
     }
     finally { setBusy(false); }
+  };
+
+  const openForgotModal = () => {
+    setNewPin('');
+    setConfirmNewPin('');
+    setEraseConfirmText('');
+    setForgotError('');
+    setForgotMode('menu');
+  };
+
+  const handleBiometricPinReset = async () => {
+    setForgotError('');
+    if (!/^\d{6}$/.test(newPin)) {
+      setForgotError('New PIN must contain exactly 6 digits.');
+      return;
+    }
+    if (newPin !== confirmNewPin) {
+      setForgotError('PIN entries do not match.');
+      return;
+    }
+    setForgotBusy(true);
+    try {
+      await auth.resetPinWithBiometrics(newPin);
+      setForgotMode('closed');
+      Alert.alert('PIN reset', 'Your new PIN is active.');
+      router.replace('/(tabs)');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      setForgotError(/cancel/i.test(msg) ? 'Biometric verification cancelled.' : msg || 'Could not reset PIN with biometrics.');
+    } finally {
+      setForgotBusy(false);
+    }
+  };
+
+  const handleEraseVault = async () => {
+    setForgotError('');
+    if (eraseConfirmText.trim().toUpperCase() !== 'RESET') {
+      setForgotError('Type RESET to confirm erasing the vault.');
+      return;
+    }
+    setForgotBusy(true);
+    try {
+      await auth.resetLockedVault();
+      setForgotMode('closed');
+      Alert.alert('Vault reset', 'Your vault has been erased. You can now start fresh.');
+      router.replace('/(tabs)');
+    } catch (err) {
+      setForgotError(err instanceof Error ? err.message : 'Could not reset vault.');
+    } finally {
+      setForgotBusy(false);
+    }
   };
 
   return (
@@ -165,8 +222,117 @@ export default function UnlockScreen() {
               style={{ marginTop: spacing.sm }}
             />
           )}
+
+          <Pressable
+            onPress={openForgotModal}
+            disabled={busy}
+            style={{ alignSelf: 'center', marginTop: spacing.md, paddingVertical: spacing.xs, paddingHorizontal: spacing.sm }}
+            accessibilityRole="button"
+          >
+            <Text style={[typography.captionMedium, { color: colors.secondary }]}>Forgot PIN?</Text>
+          </Pressable>
         </View>
       </View>
+
+      <Modal
+        visible={forgotMode !== 'closed'}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          if (!forgotBusy) setForgotMode('closed');
+        }}
+      >
+        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'center', padding: spacing.lg }}>
+          <View style={{ backgroundColor: colors.surface, borderRadius: borderRadius.xl, padding: spacing.lg }}>
+            {forgotMode === 'menu' ? (
+              <>
+                <Text style={[typography.h3, { color: colors.textPrimary }]}>Forgot PIN?</Text>
+                <Text style={[typography.body, { color: colors.textSecondary, marginTop: spacing.xs }]}>
+                  {auth.preferences.biometricEnabled
+                    ? 'You can reset your PIN using your enrolled biometrics without losing any documents, or erase the vault to start fresh.'
+                    : 'Without your PIN, encrypted documents cannot be recovered. You can erase and reset the vault to start fresh.'}
+                </Text>
+                {auth.preferences.biometricEnabled && (
+                  <Button
+                    title="Reset PIN with Biometrics"
+                    onPress={() => {
+                      setForgotError('');
+                      setForgotMode('biometric-reset');
+                    }}
+                    leftIcon={<Fingerprint size={18} color="#FFFFFF" />}
+                    fullWidth
+                    style={{ marginTop: spacing.lg }}
+                  />
+                )}
+                <Button
+                  title="Erase & Reset Vault"
+                  onPress={() => {
+                    setForgotError('');
+                    setForgotMode('erase');
+                  }}
+                  variant="outline"
+                  fullWidth
+                  style={{ marginTop: spacing.sm, borderColor: colors.danger }}
+                />
+                <Button title="Cancel" variant="outline" onPress={() => setForgotMode('closed')} fullWidth style={{ marginTop: spacing.sm }} />
+              </>
+            ) : forgotMode === 'biometric-reset' ? (
+              <>
+                <Text style={[typography.h3, { color: colors.textPrimary }]}>Reset PIN with Biometrics</Text>
+                <Text style={[typography.body, { color: colors.textSecondary, marginTop: spacing.xs }]}>
+                  Enter a new 6-digit PIN, then confirm with your fingerprint or face.
+                </Text>
+                <TextInput
+                  value={newPin}
+                  onChangeText={(v) => setNewPin(v.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="New 6-digit PIN"
+                  placeholderTextColor={colors.textMuted}
+                  secureTextEntry
+                  keyboardType="number-pad"
+                  maxLength={6}
+                  style={{ minHeight: 48, borderWidth: 1, borderColor: colors.border, borderRadius: borderRadius.md, paddingHorizontal: spacing.md, color: colors.textPrimary, marginTop: spacing.md }}
+                />
+                <TextInput
+                  value={confirmNewPin}
+                  onChangeText={(v) => setConfirmNewPin(v.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="Confirm new 6-digit PIN"
+                  placeholderTextColor={colors.textMuted}
+                  secureTextEntry
+                  keyboardType="number-pad"
+                  maxLength={6}
+                  style={{ minHeight: 48, borderWidth: 1, borderColor: colors.border, borderRadius: borderRadius.md, paddingHorizontal: spacing.md, color: colors.textPrimary, marginTop: spacing.sm }}
+                />
+                {forgotError ? <Text style={[typography.caption, { color: colors.danger, marginTop: spacing.xs }]}>{forgotError}</Text> : null}
+                <View style={{ flexDirection: 'row', gap: spacing.sm, marginTop: spacing.lg }}>
+                  <Button title="Back" variant="outline" onPress={() => setForgotMode('menu')} disabled={forgotBusy} style={{ flex: 1 }} />
+                  <Button title="Verify & Reset" onPress={handleBiometricPinReset} loading={forgotBusy} style={{ flex: 1 }} />
+                </View>
+              </>
+            ) : (
+              <>
+                <Text style={[typography.h3, { color: colors.danger }]}>Erase & Reset Vault?</Text>
+                <Text style={[typography.body, { color: colors.textSecondary, marginTop: spacing.xs }]}>
+                  This permanently deletes all encrypted documents, database records, and keys. Type RESET to confirm.
+                </Text>
+                <TextInput
+                  value={eraseConfirmText}
+                  onChangeText={setEraseConfirmText}
+                  placeholder="Type RESET"
+                  placeholderTextColor={colors.textMuted}
+                  autoCapitalize="characters"
+                  maxLength={10}
+                  style={{ minHeight: 48, borderWidth: 1, borderColor: colors.border, borderRadius: borderRadius.md, paddingHorizontal: spacing.md, color: colors.textPrimary, marginTop: spacing.md }}
+                />
+                {forgotError ? <Text style={[typography.caption, { color: colors.danger, marginTop: spacing.xs }]}>{forgotError}</Text> : null}
+                <View style={{ flexDirection: 'row', gap: spacing.sm, marginTop: spacing.lg }}>
+                  <Button title="Back" variant="outline" onPress={() => setForgotMode('menu')} disabled={forgotBusy} style={{ flex: 1 }} />
+                  <Button title="Erase Vault" onPress={handleEraseVault} loading={forgotBusy} style={{ flex: 1, backgroundColor: colors.danger }} />
+                </View>
+              </>
+            )}
+          </View>
+        </View>
+      </Modal>
     </ScreenContainer>
   );
 }

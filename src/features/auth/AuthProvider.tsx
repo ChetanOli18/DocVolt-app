@@ -4,7 +4,8 @@ import * as LocalAuthentication from 'expo-local-authentication';
 import { wrapMasterKey, unwrapMasterKey, rewrapMasterKey, validateWrappedRecord, type WrappedMasterKeyRecord } from '../../services/encryption/masterKeyWrapping';
 import * as SecureStore from 'expo-secure-store';
 import * as ScreenCapture from 'expo-screen-capture';
-import { initializeDatabase, closeDatabase } from '../../database';
+import { Directory, Paths } from 'expo-file-system';
+import { initializeDatabase, closeDatabase, databaseFile, DATABASE_NAME, LEGACY_DATABASE_NAME } from '../../database';
 import { migrateLegacyDocumentFiles } from '../../database/legacyDocumentMigration';
 import { documentRepository } from '../documents/documentRepository';
 import { hasPinConfigured, verifyPin, setPin, removePin, getSecurityPreferences, saveSecurityPreferences, type SecurityPreferences } from './index';
@@ -33,6 +34,9 @@ type AuthContextValue = {
   lock(): Promise<void>;
   runWithoutAutoLock<T>(operation: () => Promise<T>): Promise<T>;
   runExternalActionWithoutAutoLock<T>(operation: () => Promise<T>): Promise<T>;
+  wipeVault(currentPin?: string): Promise<void>;
+  resetPinWithBiometrics(newPin: string): Promise<void>;
+  resetLockedVault(): Promise<void>;
 };
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -432,13 +436,111 @@ export function AuthProvider({ children }: React.PropsWithChildren) {
     }
   }, []);
 
+  const performVaultWipe = useCallback(async () => {
+    if (lockPromise.current) await lockPromise.current;
+    await closeDatabase().catch(() => undefined);
+    documentRepository.clearMemory();
+    clearActiveMasterKey();
+    setSqlCipherVerified(false);
+    setAesGcmVerified(false);
+
+    for (const name of [
+      DATABASE_NAME,
+      `${DATABASE_NAME}-wal`,
+      `${DATABASE_NAME}-shm`,
+      LEGACY_DATABASE_NAME,
+      `${LEGACY_DATABASE_NAME}-wal`,
+      `${LEGACY_DATABASE_NAME}-shm`,
+    ]) {
+      const file = databaseFile(name);
+      if (file.exists) file.delete();
+    }
+
+    const docsDir = new Directory(Paths.document, 'docvault_documents');
+    if (docsDir.exists) docsDir.delete();
+
+    const cacheDir = new Directory(Paths.cache, 'docvault_preview');
+    if (cacheDir.exists) cacheDir.delete();
+
+    await removeBiometricKeyCopy().catch(() => undefined);
+    await removePin().catch(() => undefined);
+    await SecureStore.deleteItemAsync(LEGACY_MASTER_KEY_ID).catch(() => undefined);
+    await SecureStore.deleteItemAsync(WRAPPED_MASTER_KEY_ID).catch(() => undefined);
+    await SecureStore.deleteItemAsync('docvault.security-preferences.v1').catch(() => undefined);
+    await SecureStore.deleteItemAsync('docvault.database-migration.v1').catch(() => undefined);
+
+    setPinEnabled(false);
+    setPreferences({ biometricEnabled: false, autoLockDuration: 'immediate', hideAppPreview: true });
+    await openVault();
+  }, [openVault]);
+
+  const wipeVault = useCallback(async (currentPin?: string) => {
+    if (pinEnabledRef.current) {
+      if (!currentPin) {
+        throw new Error('Enter your current PIN to delete all vault data.');
+      }
+      const verified = await verifyPin(currentPin);
+      if (!verified.valid) {
+        throw new Error(verified.retryAfterMs > 0 ? `Try again in ${Math.ceil(verified.retryAfterMs / 1000)} seconds.` : 'PIN is incorrect.');
+      }
+    }
+    await performVaultWipe();
+  }, [performVaultWipe]);
+
+  const resetLockedVault = useCallback(async () => {
+    await performVaultWipe();
+  }, [performVaultWipe]);
+
+  const resetPinWithBiometrics = useCallback(async (newPin: string) => {
+    if (!/^\d{6}$/.test(newPin)) {
+      throw new Error('PIN must contain exactly 6 digits.');
+    }
+    if (lockPromise.current) await lockPromise.current;
+    const masterHex = await readMasterKeyHex(true);
+    if (!masterHex) {
+      throw new Error('Biometric key is not available. Cannot reset PIN.');
+    }
+    const previousWrappedStr = await SecureStore.getItemAsync(WRAPPED_MASTER_KEY_ID);
+    const wrapped = await wrapMasterKey(masterHex, newPin);
+    if ((await unwrapMasterKey(wrapped, newPin)) !== masterHex) {
+      throw new Error('Wrapped master key verification failed.');
+    }
+    await SecureStore.setItemAsync(WRAPPED_MASTER_KEY_ID, JSON.stringify(wrapped), {
+      keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+    });
+    const readBackStr = await SecureStore.getItemAsync(WRAPPED_MASTER_KEY_ID);
+    if (!readBackStr || (await unwrapMasterKey(JSON.parse(readBackStr) as WrappedMasterKeyRecord, newPin)) !== masterHex) {
+      if (previousWrappedStr) {
+        await SecureStore.setItemAsync(WRAPPED_MASTER_KEY_ID, previousWrappedStr, {
+          keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+        }).catch(() => undefined);
+      }
+      throw new Error('Stored wrapped master key verification failed.');
+    }
+    try {
+      await setPin(newPin);
+    } catch (cause) {
+      if (previousWrappedStr) {
+        await SecureStore.setItemAsync(WRAPPED_MASTER_KEY_ID, previousWrappedStr, {
+          keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+        }).catch(() => undefined);
+      }
+      throw cause;
+    }
+    await SecureStore.deleteItemAsync(LEGACY_MASTER_KEY_ID).catch(() => undefined);
+    await setActiveMasterKey(masterHex);
+    await openVault();
+  }, [openVault]);
+
   const value = useMemo<AuthContextValue>(() => ({
     status, error, pinEnabled, preferences, sqlCipherVerified, aesGcmVerified,
     unlockWithPin, unlockWithBiometrics, refreshSecuritySettings, enablePin, changePin, disablePin,
-    setBiometricEnabled, setAutoLockDuration, setHideAppPreview, lock, runWithoutAutoLock, runExternalActionWithoutAutoLock
+    setBiometricEnabled, setAutoLockDuration, setHideAppPreview, lock, runWithoutAutoLock, runExternalActionWithoutAutoLock,
+    wipeVault, resetPinWithBiometrics, resetLockedVault
   }), [status, error, pinEnabled, preferences, sqlCipherVerified, aesGcmVerified,
     unlockWithPin, unlockWithBiometrics, refreshSecuritySettings, enablePin, changePin, disablePin,
-    setBiometricEnabled, setAutoLockDuration, setHideAppPreview, lock, runWithoutAutoLock, runExternalActionWithoutAutoLock]);
+    setBiometricEnabled, setAutoLockDuration, setHideAppPreview, lock, runWithoutAutoLock, runExternalActionWithoutAutoLock,
+    wipeVault, resetPinWithBiometrics, resetLockedVault]);
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 
